@@ -1,0 +1,126 @@
+name: Deploy FDH Explorer & Snapshot to brain.labsolver.org
+
+on:
+  workflow_dispatch:
+    inputs:
+      refresh_json:
+        description: "Refresh assets/fdh_universe.json from sources.json + qc-data + repo catalogs"
+        type: boolean
+        default: true
+      rebuild_ui:
+        description: "Rebuild ux_common.css, ux_common.js & explorer.html from AI-Skill ux/kernel/ui/kit.py"
+        type: boolean
+        default: true
+  workflow_run:
+    workflows: ["Fetch QC TSV & Publish Release"]
+    types: [completed]
+  schedule:
+    - cron: "15 6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "scripts/explorer_template.html"
+      - "scripts/deploy_brain_labsolver.py"
+      - "scripts/fdh_snapshot.py"
+
+concurrency:
+  group: deploy-brain-labsolver
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Determine build flags
+        id: flags
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "refresh_json=${{ inputs.refresh_json }}" >> "$GITHUB_OUTPUT"
+            echo "rebuild_ui=${{ inputs.rebuild_ui }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "refresh_json=false" >> "$GITHUB_OUTPUT"
+            echo "rebuild_ui=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "refresh_json=true" >> "$GITHUB_OUTPUT"
+            echo "rebuild_ui=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout FiberDataHub
+        uses: actions/checkout@v4
+
+      - name: Checkout Brain-Data (gh-pages)
+        uses: actions/checkout@v4
+        with:
+          repository: frankyeh/Brain-Data
+          ref: gh-pages
+          path: brain-data
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Sparse checkout AI-Skill ux/kernel/ui (for UI rebuild)
+        if: steps.flags.outputs.rebuild_ui == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: frankyeh/AI-Skill
+          path: ai-skill
+          sparse-checkout: |
+            ux/kernel/ui
+          token: ${{ secrets.PAT_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build snapshot and/or Explorer UI
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--repo-dir brain-data)
+          if [ "${{ steps.flags.outputs.refresh_json }}" = "true" ]; then
+            args+=(--refresh-json)
+          fi
+          if [ "${{ steps.flags.outputs.rebuild_ui }}" = "true" ]; then
+            args+=(--rebuild-ui --kernel-dir ai-skill/ux/kernel)
+          fi
+          python3 -B scripts/deploy_brain_labsolver.py "${args[@]}"
+
+      - name: Verify generated JS syntax
+        if: steps.flags.outputs.rebuild_ui == 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, tempfile
+          common = open("brain-data/assets/js/ux_common.js", encoding="utf-8").read()
+          html = open("brain-data/explorer.html", encoding="utf-8").read()
+          scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S | re.I)
+          assert scripts, "No inline script found in explorer.html"
+          for label, code in [("ux_common.js", common), ("combined", common + "\n" + scripts[0])]:
+              with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+                  tf.write(code)
+                  p = tf.name
+              try:
+                  subprocess.run(["node", "--check", p], check=True)
+                  print(f"OK {label}")
+              finally:
+                  os.unlink(p)
+          PY
+
+      - name: Commit and push to Brain-Data (gh-pages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd brain-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/fdh_universe.json assets/css/ux_common.css assets/js/ux_common.js explorer.html
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "Update brain.labsolver.org FDH Explorer & snapshot"
+          git push origin gh-pages
